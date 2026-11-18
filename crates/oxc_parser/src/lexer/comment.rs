@@ -350,13 +350,15 @@ impl<C: Config> Lexer<'_, C> {
 /// byte, every match in the chunk is found, so code which wants to look at each of them
 /// does not start a new search after each one.
 ///
-/// | Matcher     | Chunk    | Used on                                           |
-/// |-------------|----------|---------------------------------------------------|
-/// | [`Neon`]    | 16 bytes | 64-bit ARM                                        |
-/// | [`Avx2`]    | 32 bytes | x86-64, if the CPU supports AVX2 (checked at runtime) |
-/// | [`Sse2`]    | 16 bytes | x86-64, otherwise                                 |
-/// | [`Simd128`] | 16 bytes | 32-bit WebAssembly built with `simd128`           |
-/// | [`Swar`]    | 8 bytes  | Everything else                                   |
+/// Each matcher is only compiled on the platforms which use it.
+///
+/// | Matcher   | Chunk    | Used on                                                 |
+/// |-----------|----------|---------------------------------------------------------|
+/// | `Neon`    | 16 bytes | 64-bit ARM                                              |
+/// | `Avx2`    | 32 bytes | x86-64, if the CPU supports AVX2, after the first bytes |
+/// | `Sse2`    | 16 bytes | x86-64, otherwise                                       |
+/// | `Simd128` | 16 bytes | 32-bit WebAssembly built with `simd128`                 |
+/// | `Swar`    | 8 bytes  | Everything else                                         |
 trait ChunkMatcher<const LEN: usize>: Copy {
     /// Indexes of the bytes of a chunk which matched, in ascending order.
     type Matches: Iterator<Item = usize>;
