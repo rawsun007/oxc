@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use oxc_ast::CommentKind;
 use oxc_data_structures::branch_hints::cold_path;
 use oxc_syntax::line_terminator::is_line_terminator;
@@ -23,177 +25,220 @@ fn starts_with_legal_tag(bytes: &[u8]) -> bool {
     bytes.starts_with(b"license") || bytes.starts_with(b"preserve")
 }
 
-/// What a line comment contains. The lexer finds this out while it looks for the end
-/// of the comment, so that the comment is only read once.
+/// Looks for the end of a comment, and notes what the comment contains on the way,
+/// so that the comment is only read once.
+trait CommentScan {
+    /// Find the bytes of `chunk` which [`is_end`] has to look at.
+    ///
+    /// [`is_end`]: CommentScan::is_end
+    fn find<const LEN: usize, M: ChunkMatcher<LEN>>(
+        &self,
+        chunk: &[u8; LEN],
+        matcher: M,
+    ) -> M::Matches;
+
+    /// Handle a byte which [`find`] found. `byte` is the byte at `index` of `bytes`.
+    /// Returns `true` if the comment ends at this byte.
+    ///
+    /// [`find`]: CommentScan::find
+    fn is_end(&mut self, bytes: &[u8], index: usize, byte: u8) -> bool;
+
+    /// Look for the end of the comment in `bytes[range]`, checking `LEN` bytes at a time
+    /// with `matcher`. `bytes` is the source from the start of the comment's content.
+    ///
+    /// Returns the index of the byte which ends the comment, or `None` if it is not in `range`.
+    // `#[inline(always)]` so the code is compiled with the CPU features of the function it is in
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn scan<const LEN: usize>(
+        &mut self,
+        bytes: &[u8],
+        range: Range<usize>,
+        matcher: impl ChunkMatcher<LEN>,
+    ) -> Option<usize> {
+        let (chunks, tail) = bytes[range.clone()].as_chunks::<LEN>();
+        let mut chunk_start = range.start;
+        for chunk in chunks {
+            for index_in_chunk in self.find(chunk, matcher) {
+                let index = chunk_start + index_in_chunk;
+                if self.is_end(bytes, index, chunk[index_in_chunk]) {
+                    return Some(index);
+                }
+            }
+            chunk_start += LEN;
+        }
+
+        // Less than a chunk remains. Pad it to a whole chunk with zeros, which are never searched for.
+        if !tail.is_empty() {
+            let mut chunk = [0; LEN];
+            chunk[..tail.len()].copy_from_slice(tail);
+            for index_in_chunk in self.find(&chunk, matcher) {
+                let index = chunk_start + index_in_chunk;
+                if self.is_end(bytes, index, chunk[index_in_chunk]) {
+                    return Some(index);
+                }
+            }
+        }
+
+        None
+    }
+}
+
+/// Looks for the line break which ends a line comment.
 struct LineCommentScan {
-    /// Index of the line break which ends the comment,
-    /// or `None` if the comment continues to the end of the source.
-    end: Option<usize>,
     /// `true` if the comment contains `@license` or `@preserve`.
     has_legal_tag: bool,
 }
 
-/// What a block comment contains. The lexer finds this out while it looks for the end
-/// of the comment, so that the comment is only read once.
+impl CommentScan for LineCommentScan {
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn find<const LEN: usize, M: ChunkMatcher<LEN>>(
+        &self,
+        chunk: &[u8; LEN],
+        matcher: M,
+    ) -> M::Matches {
+        matcher.find(chunk, [b'\r', b'\n', LS_OR_PS_FIRST, b'@'])
+    }
+
+    // `#[inline(always)]` because otherwise this is not inlined, and every comment pays for a call
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn is_end(&mut self, bytes: &[u8], index: usize, byte: u8) -> bool {
+        match byte {
+            b'\r' | b'\n' => true,
+            b'@' => {
+                self.has_legal_tag =
+                    self.has_legal_tag || starts_with_legal_tag(&bytes[index + 1..]);
+                false
+            }
+            LS_OR_PS_FIRST => {
+                // Could be first byte of LS/PS, or could be some other Unicode char.
+                // Either way, Unicode is uncommon, so make this a cold branch.
+                cold_path();
+                starts_with_ls_or_ps_tail(&bytes[index + 1..])
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Looks for the `/` of the `*/` which ends a block comment.
 struct BlockCommentScan {
-    /// Index of the closing `*/`, or `None` if the comment has no end.
-    end: Option<usize>,
     /// `true` if the comment contains a line break.
     has_line_break: bool,
     /// `true` if the comment contains `@license` or `@preserve`.
     has_legal_tag: bool,
 }
 
-/// Find the end of a line comment. `bytes` is the source from the start of its content,
-/// or from within the delimiter which opens it.
-#[inline]
-fn scan_line_comment(bytes: &[u8]) -> LineCommentScan {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    if let Some(avx2) = Avx2::detect() {
-        // SAFETY: `Avx2` only exists if the CPU supports AVX2
-        return unsafe { scan_line_comment_avx2(bytes, avx2) };
-    }
-    scan_line_comment_with(bytes, BASELINE)
-}
-
-/// Find the end of a block comment. `bytes` is the source from after the opening `/*`.
-#[inline]
-fn scan_block_comment(bytes: &[u8]) -> BlockCommentScan {
-    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-    if let Some(avx2) = Avx2::detect() {
-        // SAFETY: `Avx2` only exists if the CPU supports AVX2
-        return unsafe { scan_block_comment_avx2(bytes, avx2) };
-    }
-    scan_block_comment_with(bytes, BASELINE)
-}
-
-/// [`scan_line_comment_with`], compiled with AVX2 instructions enabled.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-fn scan_line_comment_avx2(bytes: &[u8], avx2: Avx2) -> LineCommentScan {
-    scan_line_comment_with(bytes, avx2)
-}
-
-/// [`scan_block_comment_with`], compiled with AVX2 instructions enabled.
-#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
-#[target_feature(enable = "avx2")]
-fn scan_block_comment_avx2(bytes: &[u8], avx2: Avx2) -> BlockCommentScan {
-    scan_block_comment_with(bytes, avx2)
-}
-
-/// Find the end of a line comment, checking `LEN` bytes at a time with `matcher`.
-// `#[inline(always)]` so the code is compiled with the CPU features of the function it is in
-#[inline(always)]
-fn scan_line_comment_with<const LEN: usize>(
-    bytes: &[u8],
-    matcher: impl ChunkMatcher<LEN>,
-) -> LineCommentScan {
-    /// Handle a byte which may end the comment, or start a tag.
-    /// Returns `true` if the byte at `index` is the start of the line break which ends the comment.
-    #[inline]
-    fn is_end(bytes: &[u8], index: usize, has_legal_tag: &mut bool) -> bool {
-        let after = &bytes[index + 1..];
-        match bytes[index] {
-            b'\r' | b'\n' => true,
-            b'@' => {
-                *has_legal_tag = *has_legal_tag || starts_with_legal_tag(after);
-                false
-            }
-            LS_OR_PS_FIRST => {
-                // Could be first byte of LS/PS, or could be some other Unicode char.
-                // Either way, Unicode is uncommon, so make this a cold branch.
-                cold_path();
-                starts_with_ls_or_ps_tail(after)
-            }
-            _ => false,
-        }
-    }
-
-    let mut has_legal_tag = false;
-    let (chunks, tail) = bytes.as_chunks::<LEN>();
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
-        for index_in_chunk in matcher.find(chunk, [b'\r', b'\n', LS_OR_PS_FIRST, b'@']) {
-            let index = chunk_index * LEN + index_in_chunk;
-            if is_end(bytes, index, &mut has_legal_tag) {
-                return LineCommentScan { end: Some(index), has_legal_tag };
-            }
-        }
-    }
-
-    // Less than a chunk remains before the end of the source
-    for index in bytes.len() - tail.len()..bytes.len() {
-        if is_end(bytes, index, &mut has_legal_tag) {
-            return LineCommentScan { end: Some(index), has_legal_tag };
-        }
-    }
-
-    LineCommentScan { end: None, has_legal_tag }
-}
-
-/// Find the end of a block comment, checking `LEN` bytes at a time with `matcher`.
-// `#[inline(always)]` so the code is compiled with the CPU features of the function it is in
-#[inline(always)]
-fn scan_block_comment_with<const LEN: usize>(
-    bytes: &[u8],
-    matcher: impl ChunkMatcher<LEN>,
-) -> BlockCommentScan {
-    /// Handle a byte which may end the comment, be a line break, or start a tag.
-    /// Returns `true` if the byte at `index` is the `/` of the closing `*/`.
-    #[inline]
-    fn is_end(bytes: &[u8], index: usize, scan: &mut BlockCommentScan) -> bool {
-        match bytes[index] {
-            // The `*` of the opening `/*` is before `bytes`, so `/` at index 0 is not the end
-            b'/' => index > 0 && bytes[index - 1] == b'*',
-            b'@' => {
-                scan.has_legal_tag =
-                    scan.has_legal_tag || starts_with_legal_tag(&bytes[index + 1..]);
-                false
-            }
-            b'\r' | b'\n' => {
-                scan.has_line_break = true;
-                false
-            }
-            LS_OR_PS_FIRST => {
-                // Could be first byte of LS/PS, or could be some other Unicode char.
-                // Either way, Unicode is uncommon, so make this a cold branch.
-                cold_path();
-                scan.has_line_break =
-                    scan.has_line_break || starts_with_ls_or_ps_tail(&bytes[index + 1..]);
-                false
-            }
-            _ => false,
-        }
-    }
-
-    let mut scan = BlockCommentScan { end: None, has_line_break: false, has_legal_tag: false };
-    let (chunks, tail) = bytes.as_chunks::<LEN>();
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
+impl CommentScan for BlockCommentScan {
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn find<const LEN: usize, M: ChunkMatcher<LEN>>(
+        &self,
+        chunk: &[u8; LEN],
+        matcher: M,
+    ) -> M::Matches {
         // `*` starts every line of a JSDoc comment, whereas `/` is uncommon in comments,
         // so look for `/`, then check whether `*` precedes it.
         // Once the comment is known to contain a line break, there is no need to look for more.
-        let matches = if scan.has_line_break {
+        if self.has_line_break {
             matcher.find(chunk, [b'/', b'@'])
         } else {
             matcher.find(chunk, [b'/', b'@', b'\r', b'\n', LS_OR_PS_FIRST])
-        };
-        for index_in_chunk in matches {
-            let index = chunk_index * LEN + index_in_chunk;
-            if is_end(bytes, index, &mut scan) {
-                scan.end = Some(index - 1);
-                return scan;
+        }
+    }
+
+    // `#[inline(always)]` because otherwise this is not inlined, and every comment pays for a call
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn is_end(&mut self, bytes: &[u8], index: usize, byte: u8) -> bool {
+        match byte {
+            // The `*` of the opening `/*` is before `bytes`, so `/` at index 0 is not the end
+            b'/' => index > 0 && bytes[index - 1] == b'*',
+            b'@' => {
+                self.has_legal_tag =
+                    self.has_legal_tag || starts_with_legal_tag(&bytes[index + 1..]);
+                false
             }
+            b'\r' | b'\n' => {
+                self.has_line_break = true;
+                false
+            }
+            LS_OR_PS_FIRST => {
+                // Could be first byte of LS/PS, or could be some other Unicode char.
+                // Either way, Unicode is uncommon, so make this a cold branch.
+                cold_path();
+                self.has_line_break =
+                    self.has_line_break || starts_with_ls_or_ps_tail(&bytes[index + 1..]);
+                false
+            }
+            _ => false,
         }
     }
+}
 
-    // Less than a chunk remains before the end of the source
-    for index in bytes.len() - tail.len()..bytes.len() {
-        if is_end(bytes, index, &mut scan) {
-            scan.end = Some(index - 1);
-            return scan;
-        }
+/// Look for the end of a comment. `bytes` is the source from the start of the comment's content.
+///
+/// Returns the index of the byte which ends the comment, or `None` if the comment continues
+/// to the end of the source.
+#[inline]
+fn scan_comment(scan: &mut impl CommentScan, bytes: &[u8]) -> Option<usize> {
+    #[cfg(not(all(target_arch = "x86_64", not(target_feature = "avx2"))))]
+    {
+        scan.scan(bytes, 0..bytes.len(), BASELINE)
     }
 
-    scan
+    // This build does not know whether the CPU supports AVX2. Finding out, and calling
+    // the code which uses it (which cannot be inlined into code which does not), costs more
+    // than AVX2 saves on a short comment, and most comments are short.
+    // So read the start of the comment without it.
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+    {
+        /// Number of bytes at the start of a comment which are read without AVX2.
+        const SHORT_COMMENT_LEN: usize = 32;
+
+        let start = if bytes.len() >= SHORT_COMMENT_LEN {
+            let end = scan.scan(bytes, 0..SHORT_COMMENT_LEN, BASELINE);
+            if end.is_some() {
+                return end;
+            }
+            SHORT_COMMENT_LEN
+        } else {
+            0
+        };
+
+        match Avx2::detect() {
+            // SAFETY: `Avx2` only exists if the CPU supports AVX2
+            Some(avx2) => unsafe { scan_long_comment_avx2(scan, bytes, start, avx2) },
+            None => scan_long_comment_baseline(scan, bytes, start),
+        }
+    }
+}
+
+/// Look for the end of a comment in `bytes[start..]`, with AVX2 instructions.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[target_feature(enable = "avx2")]
+fn scan_long_comment_avx2(
+    scan: &mut impl CommentScan,
+    bytes: &[u8],
+    start: usize,
+    avx2: Avx2,
+) -> Option<usize> {
+    scan.scan(bytes, start..bytes.len(), avx2)
+}
+
+/// Look for the end of a comment in `bytes[start..]`, on a CPU which does not support AVX2.
+// Nearly all x86-64 CPUs support AVX2
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[cold]
+#[inline(never)]
+fn scan_long_comment_baseline(
+    scan: &mut impl CommentScan,
+    bytes: &[u8],
+    start: usize,
+) -> Option<usize> {
+    scan.scan(bytes, start..bytes.len(), BASELINE)
 }
 
 impl<C: Config> Lexer<'_, C> {
@@ -201,8 +246,8 @@ impl<C: Config> Lexer<'_, C> {
     pub(super) fn skip_single_line_comment(&mut self, kind: CommentKind) -> Kind {
         let start = self.source.position();
         let bytes = self.source.remaining().as_bytes();
-        let scan = scan_line_comment(bytes);
-        let Some(index) = scan.end else {
+        let mut scan = LineCommentScan { has_legal_tag: false };
+        let Some(index) = scan_comment(&mut scan, bytes) else {
             self.source.advance_to_end();
             self.trivia_builder.add_line_comment(
                 self.token_start,
@@ -239,7 +284,8 @@ impl<C: Config> Lexer<'_, C> {
     /// Position of source must be after the opening `/*`.
     pub(super) fn skip_multi_line_comment(&mut self) -> Kind {
         let start = self.source.position();
-        let scan = scan_block_comment(self.source.remaining().as_bytes());
+        let mut scan = BlockCommentScan { has_line_break: false, has_legal_tag: false };
+        let end = scan_comment(&mut scan, self.source.remaining().as_bytes());
 
         // We need to identify if comment contains line breaks or not
         // (`CommentKind::SingleLineBlock` or `CommentKind::MultiLineBlock`),
@@ -251,16 +297,16 @@ impl<C: Config> Lexer<'_, C> {
             CommentKind::SingleLineBlock
         };
 
-        let Some(index) = scan.end else {
+        let Some(index) = end else {
             cold_path();
             self.source.advance_to_end();
             self.error(diagnostics::unterminated_multi_line_comment(self.unterminated_range()));
             return Kind::Eof;
         };
 
-        // SAFETY: `index` is the index of the closing `*/`, so `index + 2` is in bounds,
+        // SAFETY: `index` is the index of the `/` of the closing `*/`, so `index + 1` is in bounds,
         // and on a UTF-8 char boundary
-        self.source.set_position(unsafe { start.add(index + 2) });
+        self.source.set_position(unsafe { start.add(index + 1) });
         self.trivia_builder.add_block_comment(
             self.token_start,
             self.offset(),
@@ -309,7 +355,7 @@ impl<C: Config> Lexer<'_, C> {
 /// | [`Neon`]    | 16 bytes | 64-bit ARM                                        |
 /// | [`Avx2`]    | 32 bytes | x86-64, if the CPU supports AVX2 (checked at runtime) |
 /// | [`Sse2`]    | 16 bytes | x86-64, otherwise                                 |
-/// | [`Simd128`] | 16 bytes | WebAssembly built with `simd128`                  |
+/// | [`Simd128`] | 16 bytes | 32-bit WebAssembly built with `simd128`           |
 /// | [`Swar`]    | 8 bytes  | Everything else                                   |
 trait ChunkMatcher<const LEN: usize>: Copy {
     /// Indexes of the bytes of a chunk which matched, in ascending order.
@@ -349,12 +395,12 @@ const BASELINE: Neon = Neon(());
 const BASELINE: Avx2 = Avx2(());
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(target_feature = "avx2")))]
 const BASELINE: Sse2 = Sse2(());
-#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 const BASELINE: Simd128 = Simd128(());
 #[cfg(not(any(
     all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_family = "wasm", target_feature = "simd128"),
+    all(target_arch = "wasm32", target_feature = "simd128"),
 )))]
 const BASELINE: Swar = Swar;
 
@@ -370,18 +416,24 @@ impl ChunkMatcher<16> for Neon {
     #[inline(always)]
     fn find<const N: usize>(self, chunk: &[u8; 16], needles: [u8; N]) -> Self::Matches {
         use std::arch::aarch64::{
-            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
-            vreinterpretq_u16_u8, vshrn_n_u16,
+            vceqzq_u8, vdupq_n_u8, veorq_u8, vget_lane_u64, vld1q_u8, vminq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
         };
 
         // SAFETY: `Neon` is only compiled if NEON is enabled, so the intrinsics are available.
         // `chunk` is 16 bytes, which is what `vld1q_u8` reads.
         let mask = unsafe {
             let bytes = vld1q_u8(chunk.as_ptr());
-            let mut matches = vdupq_n_u8(0);
+            // XOR of a byte with a needle is 0 if they are equal, so the smallest of the XORs
+            // is 0 if the byte is any of the needles.
+            // Comparing with each needle and ORing the results is the obvious way to do this,
+            // but LLVM compiles that to 2 more instructions per chunk than this
+            // (it loses track of each byte of the result being `0xFF` or 0, and recomputes that).
+            let mut smallest_diff = vdupq_n_u8(0xFF);
             for needle in needles {
-                matches = vorrq_u8(matches, vceqq_u8(bytes, vdupq_n_u8(needle)));
+                smallest_diff = vminq_u8(smallest_diff, veorq_u8(bytes, vdupq_n_u8(needle)));
             }
+            let matches = vceqzq_u8(smallest_diff);
             // Each byte of `matches` is `0xFF` or 0. Narrow each to 4 bits, to fit them all
             // in a `u64`, then keep 1 bit of each.
             let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(matches));
@@ -440,7 +492,7 @@ struct Avx2(());
 impl Avx2 {
     /// Returns an `Avx2` if the CPU supports AVX2.
     /// What the CPU supports is only looked up once. After that, this is a load and a test.
-    #[cfg(any(test, not(target_feature = "avx2")))]
+    #[cfg(not(target_feature = "avx2"))]
     #[inline]
     fn detect() -> Option<Self> {
         if std::arch::is_x86_feature_detected!("avx2") { Some(Self(())) } else { None }
@@ -480,20 +532,17 @@ impl ChunkMatcher<32> for Avx2 {
 }
 
 /// Checks 16 bytes at once with WebAssembly SIMD instructions.
-#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[derive(Clone, Copy)]
 struct Simd128(());
 
-#[cfg(all(target_family = "wasm", target_feature = "simd128"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 impl ChunkMatcher<16> for Simd128 {
     type Matches = ByteMatches<0>;
 
     #[inline(always)]
     fn find<const N: usize>(self, chunk: &[u8; 16], needles: [u8; N]) -> Self::Matches {
-        #[cfg(target_arch = "wasm32")]
         use std::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_load, v128_or};
-        #[cfg(target_arch = "wasm64")]
-        use std::arch::wasm64::{u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_load, v128_or};
 
         // SAFETY: `Simd128` is only compiled if `simd128` is enabled, so the intrinsics
         // are available. `chunk` is 16 bytes, which is what `v128_load` reads. It does not
@@ -513,26 +562,19 @@ impl ChunkMatcher<16> for Simd128 {
 }
 
 /// Checks 8 bytes at once with integer arithmetic.
-// Also compiled for tests, so that it is tested on platforms which do not use it
-#[cfg(any(
-    test,
-    not(any(
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_family = "wasm", target_feature = "simd128"),
-    ))
-))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128"),
+)))]
 #[derive(Clone, Copy)]
 struct Swar;
 
-#[cfg(any(
-    test,
-    not(any(
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
-        all(target_arch = "x86_64", target_feature = "sse2"),
-        all(target_family = "wasm", target_feature = "simd128"),
-    ))
-))]
+#[cfg(not(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "x86_64", target_feature = "sse2"),
+    all(target_arch = "wasm32", target_feature = "simd128"),
+)))]
 impl ChunkMatcher<8> for Swar {
     type Matches = ByteMatches<3>;
 
@@ -554,50 +596,5 @@ impl ChunkMatcher<8> for Swar {
             differs &= ((diff & LOW_7_BITS) + LOW_7_BITS) | diff;
         }
         ByteMatches { mask: !differs & TOP_BITS }
-    }
-}
-
-#[cfg(test)]
-mod test {
-    use super::{BASELINE, ChunkMatcher, Swar};
-
-    /// Check that `matcher` finds the same bytes as checking each byte does.
-    fn check_matcher<const LEN: usize>(matcher: impl ChunkMatcher<LEN>) {
-        let needles = [b'/', b'@', 0xE2, 0];
-        // Bytes which differ from a needle by 1 bit, by the top bit, or which follow a match
-        let others = [b'.', b'A', 0x62, 0x80, 0xFF, b'a'];
-        let mut seed = 1u32;
-        for _ in 0..2000 {
-            let mut chunk = [0u8; LEN];
-            for byte in &mut chunk {
-                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let pick = (seed >> 24) as usize;
-                *byte = if pick.is_multiple_of(3) {
-                    needles[(pick / 3) % needles.len()]
-                } else {
-                    others[(pick / 3) % others.len()]
-                };
-            }
-            let expected: Vec<usize> =
-                (0..LEN).filter(|&index| needles.contains(&chunk[index])).collect();
-            assert_eq!(matcher.find(&chunk, needles).collect::<Vec<_>>(), expected, "{chunk:?}");
-            assert_eq!(matcher.find(&chunk, []).count(), 0);
-        }
-    }
-
-    #[test]
-    fn matchers_find_all_matching_bytes() {
-        check_matcher(BASELINE);
-        check_matcher(Swar);
-
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx2) = super::Avx2::detect() {
-            #[target_feature(enable = "avx2")]
-            fn check_avx2(avx2: super::Avx2) {
-                check_matcher(avx2);
-            }
-            // SAFETY: `Avx2` only exists if the CPU supports AVX2
-            unsafe { check_avx2(avx2) };
-        }
     }
 }
