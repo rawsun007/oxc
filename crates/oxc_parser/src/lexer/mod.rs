@@ -23,7 +23,7 @@ use crate::{
 };
 
 mod byte_handlers;
-mod comments;
+mod comment;
 mod identifier;
 mod jsx;
 mod keyword;
